@@ -406,26 +406,44 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      # subosito/flutter-action@v2.12.0 reports success on windows-2022 but its
+      # setup.sh fails ("unzip: command not found" under Git Bash), so the SDK is
+      # never extracted and `flutter` is not on PATH. Install the SDK directly
+      # and publish it via GITHUB_PATH, which is visible to all later steps
+      # (pwsh and bash alike).
       - name: Install flutter
-        uses: subosito/flutter-action@v2.12.0 #https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ env.FLUTTER_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "${{ env.FLUTTER_VERSION }}"
+          $zip = "$env:RUNNER_TEMP\flutter_windows.zip"
+          $url = "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$version-stable.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath "C:\" -Force
+          if (-not (Test-Path "C:\flutter\bin\flutter.bat")) { throw "Flutter SDK was not extracted to C:\flutter" }
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\flutter\bin"
+          $env:PATH = "C:\flutter\bin;$env:PATH"
+          flutter --version
+          if ($LASTEXITCODE -ne 0) { throw "flutter --version failed" }
 
       # https://github.com/flutter/flutter/issues/155685
       - name: Replace engine with rustdesk custom flutter engine
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           flutter doctor -v
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
-          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          Move-Item -Path "windows-x64-release\*" -Destination "C:\flutter\bin\cache\artifacts\engine\windows-x64-release\" -Force
 
       - name: Patch flutter
         shell: bash
         run: |
-          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
-          cd $(dirname $(dirname $(which flutter)))
+          FLUTTER_ROOT="C:/flutter"
+          command -v flutter
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$FLUTTER_ROOT"
+          cd "$FLUTTER_ROOT"
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
