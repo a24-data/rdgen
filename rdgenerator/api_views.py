@@ -284,7 +284,9 @@ def api_generate(request):
         result['status_url'] = f"/api/status?uuid={result['uuid']}&platform={result['platform']}&filename={result['filename']}"
         return JsonResponse(result)
     else:
-        return JsonResponse({"success": False, "error": result['error']}, status=result.get('status_code', 500))
+        body = {"success": False, "error": result['error']}
+        body.update({k: v for k, v in result.items() if k.startswith('github_')})
+        return JsonResponse(body, status=result.get('status_code', 500))
 
 
 def api_status(request):

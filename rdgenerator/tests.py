@@ -277,7 +277,8 @@ class GetFullUrlTests(SimpleTestCase):
         self.assertEqual(get_full_url(self.request), 'http://rdgen.example.com:8000')
 
 
-@override_settings(GENURL='https://rdgen.example.com', PROTOCOL='https')
+@override_settings(GENURL='https://rdgen.example.com', PROTOCOL='https',
+                   GHUSER='owner', REPONAME='rdgen', GHBRANCH='master', GHBEARER='test-token', SH_SECRET='')
 class GeneratorViewTests(TestCase):
     def setUp(self):
         cwd = os.getcwd()
@@ -341,3 +342,69 @@ class AdvancedKeysCatalogTests(SimpleTestCase):
         for item in ADVANCED_KEYS:
             if item.get('owned'):
                 self.assertIn(item['owned'], sections, item['key'])
+
+
+_FORM = {
+    'platform': 'windows', 'version': '1.5.3', 'exename': 'client', 'direction': 'both',
+    'installation': 'installationY', 'settings': 'settingsY', 'theme': 'system',
+    'themeDorO': 'default', 'passApproveMode': 'password-click', 'permissionsType': 'custom',
+}
+
+
+@override_settings(GENURL='https://rdgen.example.com', PROTOCOL='https',
+                   GHUSER='owner', REPONAME='rdgen', GHBRANCH='master', GHBEARER='test-token', SH_SECRET='')
+class GithubDispatchTests(TestCase):
+    def setUp(self):
+        cwd = os.getcwd()
+        tmp = tempfile.TemporaryDirectory()
+        os.chdir(tmp.name)
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, cwd)
+        cache.clear()
+        self.addCleanup(cache.clear)
+        patcher = patch_releases()
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _post(self, response, **form):
+        data = dict(_FORM, **form)
+        with mock.patch('rdgenerator.views.requests.post', return_value=response) as post:
+            result = self.client.post('/generator', data, HTTP_HOST='127.0.0.1')
+        return post, result
+
+    def test_204_without_body_is_accepted(self):
+        github = mock.Mock(status_code=204, content=b'', headers={})
+        github.json.side_effect = ValueError('no body')
+        post, result = self._post(github)
+        self.assertEqual(result.status_code, 200)
+        github.json.assert_not_called()
+
+    def test_empty_sh_secret_uses_hosted_runner(self):
+        github = mock.Mock(status_code=204, content=b'', headers={})
+        post, _ = self._post(github)
+        self.assertIn('/generator-windows.yml/', post.call_args.args[0])
+
+    @override_settings(SH_SECRET='s3cret')
+    def test_matching_sh_secret_uses_selfhosted_runner(self):
+        github = mock.Mock(status_code=204, content=b'', headers={})
+        post, _ = self._post(github, sh_secret_field='s3cret')
+        self.assertIn('/sh-generator-windows.yml/', post.call_args.args[0])
+
+    def test_rejection_reports_status_message_and_request_id(self):
+        github = mock.Mock(status_code=422, text='', headers={'X-GitHub-Request-Id': 'ABCD:1234'})
+        github.json.return_value = {'message': 'Unexpected inputs provided: ["app_version"]',
+                                    'documentation_url': 'https://docs.github.com/rest'}
+        with self.assertLogs('rdgenerator.views', level='ERROR') as logs:
+            _, result = self._post(github)
+        self.assertEqual(result.status_code, 502)
+        body = result.json()
+        self.assertIn('HTTP 422', body['error'])
+        self.assertIn('Unexpected inputs provided', body['error'])
+        self.assertEqual(body['github_request_id'], 'ABCD:1234')
+        self.assertNotIn('test-token', body['error'])
+        self.assertNotIn('test-token', ''.join(logs.output))
+
+    @override_settings(GHBEARER='')
+    def test_missing_token_is_reported_by_name(self):
+        _, result = self._post(mock.Mock())
+        self.assertIn('GHBEARER', result.json()['error'])

@@ -28,6 +28,98 @@ logger = logging.getLogger(__name__)
 _UUID_RE = re.compile(r'^[0-9a-fA-F-]{36}$')
 _NAME_RE = re.compile(r'^[\w.-]+$')
 
+
+GITHUB_API_VERSION = '2026-03-10'
+
+# Workflow file for each platform. Self-hosted Windows builds use their own file.
+_WORKFLOW_FILES = {
+    'windows': 'generator-windows.yml',
+    'windows-x86': 'generator-windows-x86.yml',
+    'linux': 'generator-linux.yml',
+    'android': 'generator-android.yml',
+    'macos': 'generator-macos.yml',
+}
+_SELFHOSTED_WORKFLOW_FILE = 'sh-generator-windows.yml'
+
+
+def _github_config_problems():
+    """Names of required GitHub settings that are missing. Never returns values."""
+    required = ('GHUSER', 'REPONAME', 'GHBRANCH', 'GHBEARER')
+    return [name for name in required if not str(getattr(_settings, name, '') or '').strip()]
+
+
+def _is_selfhosted_request(user_secret):
+    """
+    Use the self-hosted runner only when SH_SECRET is configured (non-empty)
+    and the request supplied exactly that secret. With SH_SECRET="" (as in the
+    example docker-compose.yml) an empty form field used to match, which sent
+    every Windows build to the self-hosted workflow by accident.
+    """
+    configured = str(getattr(_settings, 'SH_SECRET', '') or '')
+    if not configured or not user_secret:
+        return False
+    return secrets.compare_digest(configured, str(user_secret))
+
+
+def _github_error_details(response):
+    """
+    Build a readable description of a failed GitHub API response: HTTP status,
+    GitHub's message, field errors and the X-GitHub-Request-Id. Contains no
+    request headers, so the token never ends up in the text.
+    """
+    request_id = response.headers.get('X-GitHub-Request-Id', '')
+    message = ''
+    errors = []
+    doc_url = ''
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        message = str(body.get('message') or '')
+        doc_url = str(body.get('documentation_url') or '')
+        for err in body.get('errors') or []:
+            if isinstance(err, dict):
+                errors.append(err.get('message') or ', '.join(f"{k}={v}" for k, v in err.items()))
+            else:
+                errors.append(str(err))
+    elif response.text:
+        message = response.text.strip()[:500]
+
+    hints = {
+        401: "The GitHub token (GHBEARER) is invalid or expired.",
+        403: "The GitHub token lacks permission: it needs Actions read/write (fine-grained) or the repo and workflow scopes (classic) on GHUSER/REPONAME.",
+        404: "Repository, workflow file or branch not found, or the token cannot see the repository. Check GHUSER, REPONAME and GHBRANCH.",
+        422: "GitHub refused the workflow inputs or ref. Check GHBRANCH and that the workflow on that branch declares the inputs version, app_version and zip_url.",
+    }
+    parts = [f"HTTP {response.status_code}"]
+    if message:
+        parts.append(f"GitHub: {message}")
+    if errors:
+        parts.append("Details: " + "; ".join(str(e) for e in errors))
+    if response.status_code in hints:
+        parts.append(hints[response.status_code])
+    if doc_url:
+        parts.append(f"Docs: {doc_url}")
+    if request_id:
+        parts.append(f"Request-ID: {request_id}")
+    return {
+        "status": response.status_code,
+        "message": message,
+        "errors": errors,
+        "request_id": request_id,
+        "text": " | ".join(parts),
+    }
+
+
+def _github_headers():
+    return {
+        'Accept': 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + _settings.GHBEARER,
+        'X-GitHub-Api-Version': GITHUB_API_VERSION,
+    }
+
 def _safe_parts(uuid_val, filename):
     if not uuid_val or not _UUID_RE.match(uuid_val):
         return False
@@ -72,9 +164,23 @@ def generate_custom_client(params, full_url):
         dict with 'success' key. On success: also includes 'uuid', 'filename', 'platform', 'log_url'.
         On failure: includes 'error' and optionally 'status_code'.
     """
+    missing = _github_config_problems()
+    if missing:
+        logger.error("RDGen GitHub configuration incomplete, missing: %s", ", ".join(missing))
+        return {
+            "success": False,
+            "error": "RDGen is not configured for GitHub: missing " + ", ".join(missing),
+            "status_code": 500
+        }
     user_secret = params.get('sh_secret_field', '')
-    selfhosted = (_settings.SH_SECRET == user_secret)
+    selfhosted = _is_selfhosted_request(user_secret)
     platform = params.get('platform', 'windows')
+    if platform not in _WORKFLOW_FILES:
+        return {
+            "success": False,
+            "error": f"Unsupported platform '{platform}'. Supported: " + ", ".join(_WORKFLOW_FILES),
+            "status_code": 400
+        }
     version = params.get('version') or latest_release_version()
     app_version = params.get('app_version', '')
     # app_version overrides the version string embedded in the built client
@@ -334,22 +440,10 @@ def generate_custom_client(params, full_url):
     encodedCustom = base64_bytes.decode("ascii")
 
     ####from here run the github action, we need user, repo, access token.
-    if platform == 'windows':
-        url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/generator-windows.yml/dispatches'
-        if selfhosted:
-            url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/sh-generator-windows.yml/dispatches'
-    if platform == 'windows-x86':
-        url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/generator-windows-x86.yml/dispatches'
-    elif platform == 'linux':
-        url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/generator-linux.yml/dispatches'
-    elif platform == 'android':
-        url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/generator-android.yml/dispatches'
-    elif platform == 'macos':
-        url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/generator-macos.yml/dispatches'
-    else:
-        url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/generator-windows.yml/dispatches'
-        if selfhosted:
-            url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/sh-generator-windows.yml/dispatches'
+    workflow_file = _WORKFLOW_FILES[platform]
+    if selfhosted and platform == 'windows':
+        workflow_file = _SELFHOSTED_WORKFLOW_FILE
+    url = 'https://api.github.com/repos/'+_settings.GHUSER+'/'+_settings.REPONAME+'/actions/workflows/'+workflow_file+'/dispatches'
 
     inputs_raw = {
         "server":server,
@@ -415,44 +509,62 @@ def generate_custom_client(params, full_url):
         },
         "return_run_details": True
     } 
-    headers = {
-        'Accept':  'application/vnd.github+json',
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer '+_settings.GHBEARER,
-        'X-GitHub-Api-Version': '2026-03-10'
-    }
+    headers = _github_headers()
     new_github_run = GithubRun(
         uuid=myuuid,
         status="Starting generator...please wait"
     )
     try:
-        response = requests.post(url, json=data, headers=headers)
-        if response.status_code == 204 or response.status_code == 200:
-            github_data = response.json()
-            logger.info("%s", github_data)
-            new_github_run.github_run_id = github_data.get('workflow_run_id')
-            new_github_run.status = "in_progress"
-            new_github_run.save()
-
-            return {
-                "success": True,
-                "uuid": myuuid,
-                "filename": filename,
-                "platform": platform,
-                "log_url": github_data.get('html_url')
-            }
-        else:
-            return {
-                "success": False,
-                "error": "GitHub rejected the start request",
-                "status_code": 500
-            }
-    except Exception as e:
+        response = requests.post(url, json=data, headers=headers, timeout=30)
+    except requests.RequestException as e:
+        logger.error("GitHub dispatch for %s (%s) failed to connect: %s", workflow_file, platform, e.__class__.__name__)
         return {
             "success": False,
-            "error": f"Connection error: {str(e)}",
-            "status_code": 500
+            "error": f"Connection error to GitHub: {e.__class__.__name__}",
+            "status_code": 502
         }
+
+    if response.status_code in (200, 204):
+        # 200: return_run_details was honoured, the body holds the run id and URLs.
+        # 204: older behaviour, no body at all, so do not call response.json().
+        github_data = {}
+        if response.status_code == 200 and response.content:
+            try:
+                github_data = response.json() or {}
+            except ValueError:
+                github_data = {}
+        run_id = github_data.get('workflow_run_id')
+        log_url = github_data.get('html_url') or (
+            f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}/actions/runs/{run_id}" if run_id
+            else f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}/actions/workflows/{workflow_file}"
+        )
+        logger.info("GitHub dispatch accepted: workflow=%s platform=%s http=%s run_id=%s request_id=%s",
+                    workflow_file, platform, response.status_code, run_id,
+                    response.headers.get('X-GitHub-Request-Id', ''))
+        new_github_run.github_run_id = run_id
+        new_github_run.status = "in_progress"
+        new_github_run.save()
+
+        return {
+            "success": True,
+            "uuid": myuuid,
+            "filename": filename,
+            "platform": platform,
+            "log_url": log_url
+        }
+
+    details = _github_error_details(response)
+    logger.error("GitHub rejected dispatch: workflow=%s platform=%s ref=%s %s",
+                 workflow_file, platform, _settings.GHBRANCH, details['text'])
+    return {
+        "success": False,
+        "error": "GitHub rejected the start request: " + details['text'],
+        "github_status": details['status'],
+        "github_message": details['message'],
+        "github_errors": details['errors'],
+        "github_request_id": details['request_id'],
+        "status_code": 502
+    }
 
 
 def _get_run_status(uuid_val):
@@ -471,9 +583,12 @@ def _get_run_status(uuid_val):
     except GithubRun.DoesNotExist:
         return {"found": False}
 
-    github_log_url = f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}/actions/runs/{gh_run.github_run_id}"
+    if gh_run.github_run_id:
+        github_log_url = f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}/actions/runs/{gh_run.github_run_id}"
+    else:
+        github_log_url = f"https://github.com/{_settings.GHUSER}/{_settings.REPONAME}/actions"
 
-    if gh_run.status not in ['success', 'failure', 'cancelled', 'timed_out', 'skipped']:
+    if gh_run.github_run_id and gh_run.status not in ['success', 'failure', 'cancelled', 'timed_out', 'skipped']:
         headers = {
             "Authorization": f"Bearer {_settings.GHBEARER}",
             "Accept": "application/vnd.github+json"
@@ -515,7 +630,9 @@ def generator_view(request):
                     'log_url': result['log_url']
                 })
             else:
-                return JsonResponse({"error": result['error']}, status=result.get('status_code', 500))
+                body = {"error": result['error']}
+                body.update({k: v for k, v in result.items() if k.startswith('github_')})
+                return JsonResponse(body, status=result.get('status_code', 500))
     else:
         form = GenerateForm()
     #return render(request, 'maintenance.html')
@@ -712,14 +829,16 @@ def startgh(request):
             "filename":data_.get('filename')
         }
     } 
-    headers = {
-        'Accept':  'application/vnd.github+json',
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer '+_settings.GHBEARER,
-        'X-GitHub-Api-Version': '2026-03-10'
-    }
-    response = requests.post(url, json=data, headers=headers)
-    logger.info("%s", response)
+    headers = _github_headers()
+    try:
+        response = requests.post(url, json=data, headers=headers, timeout=30)
+    except requests.RequestException as e:
+        logger.error("startgh: GitHub dispatch failed to connect: %s", e.__class__.__name__)
+        return JsonResponse({"error": f"Connection error to GitHub: {e.__class__.__name__}"}, status=502)
+    if response.status_code not in (200, 204):
+        details = _github_error_details(response)
+        logger.error("startgh: GitHub rejected dispatch: %s", details['text'])
+        return JsonResponse({"error": "GitHub rejected the start request: " + details['text']}, status=502)
     return HttpResponse(status=204)
 
 def save_png(file, uuid, domain, name):
