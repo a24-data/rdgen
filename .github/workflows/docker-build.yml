@@ -10,6 +10,11 @@ on:
 
 jobs:
   build:
+    # Only when Docker Hub credentials are configured in this repository
+    # (variable DOCKERHUB_USERNAME, secret DOCKERHUB_TOKEN). Without them the job
+    # failed on every push with "Username and password required"; the image is
+    # built on the server from the source instead.
+    if: vars.DOCKERHUB_USERNAME != ''
     runs-on: ubuntu-latest
     steps:
       - name: set docker image tag
