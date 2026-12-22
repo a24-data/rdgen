@@ -167,7 +167,18 @@ jobs:
               brew install "$@"
             fi
           }
-          brew_install imagemagick potrace nasm cmake gcc wget ninja
+          # Prints the names of the given tools that are not on PATH yet.
+          missing() { for t in "$@"; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          # Homebrew dropped Intel macOS in September 2026: no bottles any more, every
+          # formula builds from source. gcc (~2h) and llvm (>2.5h) alone exceeded the
+          # 6h job limit, and the build uses Xcode's clang/libclang anyway. So on Intel
+          # install only what is really needed and keep tools the runner already has.
+          INTEL=false; [ "$(uname -m)" = "x86_64" ] && INTEL=true
+          if $INTEL; then
+            brew_install imagemagick potrace $(missing cmake wget ninja)
+          else
+            brew_install imagemagick potrace nasm cmake gcc wget ninja
+          fi
           echo "$(brew --prefix imagemagick)/bin" >> $GITHUB_PATH
 
       - name: Update macOS Info.plist and settings
@@ -318,10 +329,28 @@ jobs:
           python themeColors.py
           
       - name: Install build runtime
+        shell: bash
         run: |
-          if ! brew install llvm create-dmg; then
-            for f in $(brew list --formula | grep -E '^python@'); do brew link --overwrite "$f" || true; done
-            brew install llvm create-dmg
+          brew_install() {
+            # A formula pulled in as a dependency (e.g. python@x.y) can fail to link
+            # because the runner image already has files at /usr/local/bin. Then
+            # overwrite those links and install again, so the step does not fail.
+            if ! brew install "$@"; then
+              for f in $(brew list --formula | grep -E '^python@'); do brew link --overwrite "$f" || true; done
+              brew install "$@"
+            fi
+          }
+          # Prints the names of the given tools that are not on PATH yet.
+          missing() { for t in "$@"; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          # Homebrew dropped Intel macOS in September 2026: no bottles any more, every
+          # formula builds from source. gcc (~2h) and llvm (>2.5h) alone exceeded the
+          # 6h job limit, and the build uses Xcode's clang/libclang anyway. So on Intel
+          # install only what is really needed and keep tools the runner already has.
+          INTEL=false; [ "$(uname -m)" = "x86_64" ] && INTEL=true
+          if $INTEL; then
+            brew_install create-dmg
+          else
+            brew_install llvm create-dmg
           fi
           # pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner
           if command -v pkg-config &>/dev/null; then
@@ -635,10 +664,28 @@ jobs:
           popd
 
       - name: Install build runtime
+        shell: bash
         run: |
-          if ! brew install llvm create-dmg nasm cmake gcc wget ninja; then
-            for f in $(brew list --formula | grep -E '^python@'); do brew link --overwrite "$f" || true; done
-            brew install llvm create-dmg nasm cmake gcc wget ninja
+          brew_install() {
+            # A formula pulled in as a dependency (e.g. python@x.y) can fail to link
+            # because the runner image already has files at /usr/local/bin. Then
+            # overwrite those links and install again, so the step does not fail.
+            if ! brew install "$@"; then
+              for f in $(brew list --formula | grep -E '^python@'); do brew link --overwrite "$f" || true; done
+              brew install "$@"
+            fi
+          }
+          # Prints the names of the given tools that are not on PATH yet.
+          missing() { for t in "$@"; do command -v "$t" >/dev/null 2>&1 || echo "$t"; done; }
+          # Homebrew dropped Intel macOS in September 2026: no bottles any more, every
+          # formula builds from source. gcc (~2h) and llvm (>2.5h) alone exceeded the
+          # 6h job limit, and the build uses Xcode's clang/libclang anyway. So on Intel
+          # install only what is really needed and keep tools the runner already has.
+          INTEL=false; [ "$(uname -m)" = "x86_64" ] && INTEL=true
+          if $INTEL; then
+            brew_install create-dmg $(missing cmake wget ninja)
+          else
+            brew_install llvm create-dmg nasm cmake gcc wget ninja
           fi
           # pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner
           if command -v pkg-config &>/dev/null; then
